@@ -14,11 +14,11 @@ fun signingProperty(name: String): String? =
     System.getenv(name) ?: localProperties.getProperty(name)
 
 android {
-    namespace = "com.msgrelay"
+    namespace = "com.abuki.msgrelay"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.msgrelay"
+        applicationId = "com.abuki.msgrelay"
         minSdk = 26
         targetSdk = 34
         versionCode = 2

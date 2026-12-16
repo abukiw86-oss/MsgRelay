@@ -12,12 +12,12 @@
 }
 
 # Keep our core models and database entities
--keep class com.msgrelay.core.telegram.** { *; }
--keep class com.msgrelay.core.security.** { *; }
--keep class com.msgrelay.core.commands.** { *; }
--keep class com.msgrelay.core.relay.** { *; }
--keep class com.msgrelay.core.database.** { *; }
--keep class com.msgrelay.core.preferences.** { *; }
+-keep class com.abuki.msgrelay.core.telegram.** { *; }
+-keep class com.abuki.msgrelay.core.security.** { *; }
+-keep class com.abuki.msgrelay.core.commands.** { *; }
+-keep class com.abuki.msgrelay.core.relay.** { *; }
+-keep class com.abuki.msgrelay.core.database.** { *; }
+-keep class com.abuki.msgrelay.core.preferences.** { *; }
 
 # WorkManager Workers
 -keep class * extends androidx.work.Worker { *; }

@@ -138,7 +138,7 @@ The workflow fails fast if the tag (e.g. `v2.1`) doesn't match `versionName` in 
 ## 📁 Project Structure
 
 ```
-app/src/main/java/com/msgrelay/
+app/src/main/java/com/abuki/msgrelay/
 ├── MainActivity.kt              # Splash → Pairing → Dashboard navigation
 ├── SmsRelayApp.kt               # Process start: crash recovery + engine boot
 ├── core/

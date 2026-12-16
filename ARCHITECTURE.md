@@ -62,7 +62,7 @@ This document describes the complete architecture of the serverless SMS → Tele
 ## 3. Module Map
 
 ```
-com.msgrelay
+com.abuki.msgrelay
 ├── MainActivity.kt                Navigation: Splash → Pairing → Dashboard; permissions,
 │                                  battery exemption, engine bootstrapping on resume
 ├── SmsRelayApp.kt                 Process start: crash recovery, periodic workers,
