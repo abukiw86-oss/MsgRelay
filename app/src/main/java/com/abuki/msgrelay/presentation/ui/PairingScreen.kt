@@ -1,0 +1,512 @@
+package com.abuki.msgrelay.presentation.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.abuki.msgrelay.core.commands.CommandPoller
+import com.abuki.msgrelay.core.preferences.PreferencesManager
+import com.abuki.msgrelay.core.security.Vault
+import com.abuki.msgrelay.core.telegram.TelegramApiClient
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+private enum class PairingStep { TOKEN, CODE }
+
+/**
+ * Serverless pairing flow:
+ *
+ *  1. The user pastes their OWN bot token (created via @BotFather) - it is
+ *     validated against Telegram with getMe and kept in memory only.
+ *  2. The app shows a local 6-digit code and long-polls the bot; the user
+ *     sends "/start <code>" in their Telegram chat. On match, the phone
+ *     binds itself (token + chat id sealed in the Vault) - no server involved.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PairingScreen(onPairingSuccess: () -> Unit) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { PreferencesManager.getInstance(context) }
+    val vault = remember { Vault.getInstance(context) }
+
+    var step by rememberSaveable { mutableStateOf(PairingStep.TOKEN) }
+    var botToken by rememberSaveable { mutableStateOf("") }
+    var botUsername by rememberSaveable { mutableStateOf("") }
+    var pairingCode by rememberSaveable { mutableStateOf(prefs.pairingCode ?: "") }
+
+    var isBusy by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var tokenVisible by remember { mutableStateOf(false) }
+    var waitingForStart by remember { mutableStateOf(false) }
+    var codeInvalidated by remember { mutableStateOf(false) }
+
+    // Step 1: validate the pasted token against Telegram.
+    fun validateToken() {
+        focusManager.clearFocus()
+        val token = botToken.trim()
+        if (token.isBlank()) {
+            errorMessage = "Please paste your bot token."
+            return
+        }
+
+        isBusy = true
+        errorMessage = null
+        scope.launch {
+            TelegramApiClient.getMe(token).fold(
+                onSuccess = { identity ->
+                    botUsername = identity.username ?: ""
+                    pairingCode = prefs.startPairing()
+                    waitingForStart = false
+                    codeInvalidated = false
+                    step = PairingStep.CODE
+                    isBusy = false
+                },
+                onFailure = { error ->
+                    isBusy = false
+                    errorMessage = when (error) {
+                        is com.abuki.msgrelay.core.telegram.TelegramException.Unauthorized ->
+                            "That token was rejected by Telegram. Check that you copied the full bot token."
+                        else -> error.message ?: "Could not reach Telegram. Check your connection."
+                    }
+                }
+            )
+        }
+    }
+
+    // Step 2: long-poll the user's bot until "/start <code>" arrives.
+    LaunchedEffect(step) {
+        if (step != PairingStep.CODE || botToken.isBlank()) return@LaunchedEffect
+
+        while (isActive) {
+            if (!prefs.pairingCodeIsValid) {
+                codeInvalidated = true
+                return@LaunchedEffect
+            }
+            waitingForStart = true
+
+            val outcome = CommandPoller.pollOnce(context, botToken.trim(), timeoutSeconds = 25)
+            if (outcome.bound || vault.isBound) {
+                prefs.clearPairingCode()
+                onPairingSuccess()
+                return@LaunchedEffect
+            }
+
+            if (!prefs.pairingCodeIsValid) {
+                codeInvalidated = true
+                return@LaunchedEffect
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        if (step == PairingStep.TOKEN) "Link Your Bot" else "Confirm Link",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                contentDescription = "Logo",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .size(56.dp)
+                    .padding(bottom = 8.dp)
+            )
+
+            Text(
+                text = "MsgRelay",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+
+            Text(
+                text = "Your own bot. Your own chat. No server in between.",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 6.dp, bottom = 24.dp)
+            )
+
+            when (step) {
+                PairingStep.TOKEN -> TokenStep(
+                    botToken = botToken,
+                    onTokenChange = { botToken = it },
+                    tokenVisible = tokenVisible,
+                    onToggleVisibility = { tokenVisible = !tokenVisible },
+                    isBusy = isBusy,
+                    errorMessage = errorMessage,
+                    onSubmit = {
+                        focusManager.clearFocus()
+                        validateToken()
+                    }
+                )
+
+                PairingStep.CODE -> CodeStep(
+                    botUsername = botUsername,
+                    pairingCode = if (pairingCode.isNotBlank()) pairingCode else prefs.pairingCode.orEmpty(),
+                    waitingForStart = waitingForStart,
+                    codeInvalidated = codeInvalidated,
+                    onCopyCommand = { command ->
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("pairing command", command))
+                    },
+                    onNewCode = {
+                        pairingCode = prefs.startPairing()
+                        codeInvalidated = false
+                        waitingForStart = false
+                    },
+                    onRestart = {
+                        prefs.clearPairingCode()
+                        pairingCode = ""
+                        errorMessage = null
+                        waitingForStart = false
+                        codeInvalidated = false
+                        step = PairingStep.TOKEN
+                    }
+                )
+            }
+        }
+    }
+}
+
+// -- Step 1: bot token --------------------------------------------------------
+
+@Composable
+private fun TokenStep(
+    botToken: String,
+    onTokenChange: (String) -> Unit,
+    tokenVisible: Boolean,
+    onToggleVisibility: () -> Unit,
+    isBusy: Boolean,
+    errorMessage: String?,
+    onSubmit: () -> Unit
+) {
+    StepCard(
+        icon = Icons.Default.SmartToy,
+        title = "Step 1: Create & paste your bot token",
+        subtitle = "Chat with @BotFather on Telegram, send /newbot, then copy the token it gives you."
+    ) {
+        OutlinedTextField(
+            value = botToken,
+            onValueChange = onTokenChange,
+            label = { Text("Bot Token") },
+            placeholder = { Text("123456789:AAH...") },
+            singleLine = true,
+            visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+            trailingIcon = {
+                IconButton(onClick = onToggleVisibility) {
+                    Icon(
+                        imageVector = if (tokenVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = if (tokenVisible) "Hide token" else "Show token"
+                    )
+                }
+            },
+            textStyle = LocalTextStyle.current.copy(
+                fontSize = 15.sp,
+                fontFamily = FontFamily.Monospace
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        val context = LocalContext.current
+        OutlinedButton(
+            onClick = {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/BotFather"))
+                runCatching { context.startActivity(intent) }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Open @BotFather in Telegram")
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "🔒 Your token is encrypted on this device and never sent to any server except Telegram itself.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+
+        errorMessage?.let { error ->
+            Spacer(modifier = Modifier.height(10.dp))
+            ErrorCard(error)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Button(
+            onClick = onSubmit,
+            enabled = !isBusy && botToken.isNotBlank(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            if (isBusy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Text("Validate & Continue", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+// -- Step 2: code confirmation ------------------------------------------------
+
+@Composable
+private fun CodeStep(
+    botUsername: String,
+    pairingCode: String,
+    waitingForStart: Boolean,
+    codeInvalidated: Boolean,
+    onCopyCommand: (String) -> Unit,
+    onNewCode: () -> Unit,
+    onRestart: () -> Unit
+) {
+    val context = LocalContext.current
+    val command = "/start $pairingCode"
+
+    // Pulsing "waiting" indicator
+    val pulseTransition = rememberInfiniteTransition(label = "waiting_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "waiting_alpha"
+    )
+
+    StepCard(
+        icon = Icons.Default.Pin,
+        title = "Step 2: Send this command to your bot",
+        subtitle = if (botUsername.isNotBlank()) "Open @${botUsername} in Telegram and send:" else "Open your bot in Telegram and send:"
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = command,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center
+            )
+            IconButton(onClick = { onCopyCommand(command) }) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = "Copy command",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (botUsername.isNotBlank()) {
+            Button(
+                onClick = {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/$botUsername"))
+                    runCatching { context.startActivity(intent) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open Bot in Telegram")
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
+        if (codeInvalidated) {
+            ErrorCard("This code expired or was invalidated. Generate a fresh one to continue.")
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = onNewCode,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Generate New Code")
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .graphicsLayer { alpha = pulseAlpha }
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color(0xFF00C853))
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = if (waitingForStart) "Waiting for the command from Telegram…" else "Ready and polling for your command…",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "The phone confirms the link itself - the code proves you control both this phone and the chat.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+        TextButton(onClick = onRestart, modifier = Modifier.fillMaxWidth()) {
+            Text("Start over with a different token")
+        }
+    }
+}
+
+// -- Shared pieces -------------------------------------------------------------
+
+@Composable
+private fun StepCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = title,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = subtitle,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ErrorCard(message: String) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Default.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = message,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                fontSize = 13.sp
+            )
+        }
+    }
+}
