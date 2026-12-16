@@ -1,4 +1,4 @@
-package com.msgrelay
+package com.abuki.msgrelay
 
 import android.Manifest
 import android.content.Context
@@ -19,13 +19,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import com.msgrelay.core.security.Vault
-import com.msgrelay.presentation.ui.DashboardScreen
-import com.msgrelay.presentation.ui.PairingScreen
-import com.msgrelay.presentation.ui.SplashScreen
-import com.msgrelay.worker.CommandPollWorker
-import com.msgrelay.worker.SyncForegroundService
-import com.msgrelay.worker.SyncWorker
+import com.abuki.msgrelay.core.security.Vault
+import com.abuki.msgrelay.presentation.ui.DashboardScreen
+import com.abuki.msgrelay.presentation.ui.PairingScreen
+import com.abuki.msgrelay.presentation.ui.SplashScreen
+import com.abuki.msgrelay.worker.CommandPollWorker
+import com.abuki.msgrelay.worker.SyncForegroundService
+import com.abuki.msgrelay.worker.SyncWorker
 
 class MainActivity : ComponentActivity() {
 
