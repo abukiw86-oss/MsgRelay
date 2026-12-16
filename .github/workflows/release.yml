@@ -59,7 +59,22 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          # Dependency downloads can hit transient CDN failures on hosted
+          # runners; retry before giving up on the release build. Retries use
+          # --refresh-dependencies to bust any stale "artifact missing" markers
+          # left in the restored Gradle cache by a failed first attempt.
+          attempt=1
+          extra_args=""
+          until ./gradlew assembleRelease --no-daemon $extra_args; do
+            if [ "$attempt" -ge 3 ]; then
+              echo "::error::assembleRelease failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::assembleRelease attempt $attempt failed; retrying in 30s..."
+            attempt=$((attempt + 1))
+            extra_args="--refresh-dependencies"
+            sleep 30
+          done
 
       - name: Verify APK signature
         run: |
