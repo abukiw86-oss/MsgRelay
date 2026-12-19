@@ -38,7 +38,9 @@ import androidx.compose.ui.window.Dialog
 import com.abuki.msgrelay.core.database.LocalDatabase
 import com.abuki.msgrelay.core.database.LocalMessage
 import com.abuki.msgrelay.core.preferences.PreferencesManager
+import com.abuki.msgrelay.core.relay.RelayMode
 import com.abuki.msgrelay.core.security.Vault
+import com.abuki.msgrelay.core.server.ServerApiClient
 import com.abuki.msgrelay.worker.CommandPollWorker
 import com.abuki.msgrelay.worker.SyncForegroundService
 import com.abuki.msgrelay.worker.SyncWorker
@@ -477,8 +479,17 @@ fun DashboardScreen(
                 Button(
                     onClick = {
                         showUnpairDialog = false
-                        // Serverless unpair: wipe local secrets + stop every engine.
-                        Vault.getInstance(context).clear()
+                        // Best-effort: revoke the token server-side first (shared
+                        // mode), then wipe local secrets + stop every engine.
+                        val vault = Vault.getInstance(context)
+                        if (vault.mode == RelayMode.SHARED_BOT) {
+                            vault.deviceToken?.let { token ->
+                                scope.launch(Dispatchers.IO) {
+                                    ServerApiClient.unpair(prefs.serverUrl, token)
+                                }
+                            }
+                        }
+                        vault.clear()
                         prefs.clearPairing()
                         CommandPollWorker.cancel(context)
                         SyncForegroundService.stop(context)

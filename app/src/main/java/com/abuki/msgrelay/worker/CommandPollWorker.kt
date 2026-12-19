@@ -13,6 +13,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkerParameters
 import androidx.work.WorkManager
 import com.abuki.msgrelay.core.commands.CommandPoller
+import com.abuki.msgrelay.core.relay.RelayMode
 import com.abuki.msgrelay.core.security.Vault
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +42,9 @@ class CommandPollWorker(
 
         /** Background safety net: consume bot commands at least every 15 minutes. */
         fun enqueuePeriodic(context: Context) {
+            // Shared-bot mode: the server owns the bot, no local polling needed.
+            if (Vault.getInstance(context).mode != RelayMode.OWN_BOT) return
+
             val request = PeriodicWorkRequestBuilder<CommandPollWorker>(
                 PERIODIC_INTERVAL_MINUTES, TimeUnit.MINUTES
             )
@@ -57,6 +61,9 @@ class CommandPollWorker(
 
         /** Immediate poll on boot, app open, network recovery, or pairing. */
         fun enqueueOnce(context: Context) {
+            // Shared-bot mode: the server owns the bot, no local polling needed.
+            if (Vault.getInstance(context).mode != RelayMode.OWN_BOT) return
+
             val request = OneTimeWorkRequestBuilder<CommandPollWorker>()
                 .setConstraints(networkConstraints())
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
@@ -82,8 +89,8 @@ class CommandPollWorker(
         val vault = Vault.getInstance(applicationContext)
         val token = vault.botToken
 
-        if (token.isNullOrBlank() || !vault.isBound) {
-            // Nothing to poll: quietly stop this chain.
+        // Shared-bot mode: the server owns the bot, nothing to poll here.
+        if (vault.mode != RelayMode.OWN_BOT || token.isNullOrBlank()) {
             return Result.success()
         }
 

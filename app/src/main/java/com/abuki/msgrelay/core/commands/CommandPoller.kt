@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.abuki.msgrelay.core.database.LocalDatabase
 import com.abuki.msgrelay.core.preferences.PreferencesManager
+import com.abuki.msgrelay.core.relay.RelayMode
 import com.abuki.msgrelay.core.security.Vault
 import com.abuki.msgrelay.core.telegram.TelegramApiClient
 import com.abuki.msgrelay.worker.CommandPollWorker
@@ -12,15 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
-data class PollOutcome(val updatesProcessed: Int, val bound: Boolean)
-
-/**
- * On-device replacement for the former server webhook.
- *
- * Long-polls the user's own bot for commands (/start, /status, /unpair) and
- * applies them against local state. There is no server: the phone is the only
- * consumer of its own bot's update stream.
- */
+data class PollOutcome(val updatesProcessed: Int, val bound: Boolean) 
 object CommandPoller {
 
     private const val TAG = "CommandPoller"
@@ -30,12 +23,7 @@ object CommandPoller {
 
     /** Telegram allows a single getUpdates consumer - serialize cycles in-process. */
     private val mutex = Mutex()
-
-    /**
-     * Runs one getUpdates cycle and handles every received command.
-     * @param botToken the token to poll with (entered token during pairing,
-     *                 vault token once bound)
-     */
+ 
     suspend fun pollOnce(
         context: Context,
         botToken: String,
@@ -44,6 +32,10 @@ object CommandPoller {
         val prefs = PreferencesManager.getInstance(context)
         val vault = Vault.getInstance(context)
 
+        if (vault.mode != RelayMode.OWN_BOT && vault.mode != null) {
+            return@withLock PollOutcome(0, vault.isBound)
+        }
+
         val updates = TelegramApiClient.getUpdates(botToken, prefs.telegramUpdateOffset, timeoutSeconds)
             .getOrElse { error ->
                 Log.w(TAG, "getUpdates failed: ${error.message}")
@@ -51,8 +43,7 @@ object CommandPoller {
             }
 
         var bound = vault.isBound
-        for (update in updates) {
-            // Advance the offset first: a crash mid-handling must not loop forever.
+        for (update in updates) { 
             prefs.telegramUpdateOffset = update.updateId + 1
             bound = handle(context, botToken, prefs, vault, update) || bound
         }
@@ -102,7 +93,7 @@ object CommandPoller {
         if (vault.isBound) {
             reply(
                 botToken, update.chatId,
-                "✅ *Already linked*\n\nThis phone is relaying SMS to this chat.\n\n" +
+                "*Already linked*\n\nThis phone is relaying SMS to this chat.\n\n" +
                     "Commands: /status · /unpair"
             )
             return true
@@ -113,19 +104,17 @@ object CommandPoller {
             prefs.resetPairingAttempts()
             prefs.saveTelegramUser(update.fromFirstName, update.fromUsername)
             prefs.clearPairingCode()
-            vault.saveBinding(botToken, update.chatId)
+            vault.saveOwnBinding(botToken, update.chatId)
             Log.i(TAG, "Device bound to Telegram chat ${update.chatId}")
             reply(
                 botToken, update.chatId,
-                "🎉 *Device linked successfully!*\n\n" +
+                "*Device linked successfully!*\n\n" +
                     "Any SMS received on this phone will now be forwarded here.\n\n" +
                     "Commands: /status · /unpair"
             )
             return true
-        }
+        } 
 
-        // Wrong or missing code: rate-limit pairing attempts on-device so a
-        // code cannot be brute-forced by messaging the bot.
         val failures = prefs.registerPairingAttempt()
         if (failures >= MAX_PAIRING_ATTEMPTS) {
             Log.w(TAG, "Pairing invalidated after $failures failed attempts.")
@@ -133,7 +122,7 @@ object CommandPoller {
         }
         reply(
             botToken, update.chatId,
-            "⚠️ That pairing code isn't active.\nOpen the Message on Telegram app and start pairing to get a fresh code."
+            " That pairing code isn't active.\nOpen the Message on Telegram app and start pairing to get a fresh code."
         )
         return false
     }
@@ -146,7 +135,7 @@ object CommandPoller {
         update: TelegramApiClient.IncomingUpdate
     ): Boolean {
         if (!vault.isBound) {
-            reply(botToken, update.chatId, "ℹ️ This device is not linked yet. Open the app to pair it.")
+            reply(botToken, update.chatId, "This device is not linked yet. Open the app to pair it.")
             return false
         }
 
@@ -173,8 +162,7 @@ object CommandPoller {
             reply(botToken, update.chatId, "ℹ️ This device is not linked.")
             return false
         }
-
-        // Reply first - the token is wiped immediately afterwards.
+ 
         reply(botToken, update.chatId, "🧹 *Device unlinked.*\n\nForwarding stopped. Pair again from the app anytime.")
         vault.clear()
         prefs.clearPairing()
@@ -198,8 +186,7 @@ object CommandPoller {
             prefs.pairingCode != null -> reply(
                 botToken, update.chatId,
                 "⏳ Waiting for pairing.\nOpen the app and send the code it shows you as:\n`/start <code>`"
-            )
-            // Unpaired with no active code: stay silent.
+            ) 
         }
     }
 

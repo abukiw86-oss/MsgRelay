@@ -18,6 +18,7 @@ class PreferencesManager private constructor(context: Context) {
         private const val PREFS_NAME = "sms_relay_prefs"
 
         private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_SERVER_URL = "server_url"
         private const val KEY_TG_USERNAME = "tg_username"
         private const val KEY_TG_FIRST_NAME = "tg_first_name"
         private const val KEY_FORWARDING_ENABLED = "forwarding_enabled"
@@ -27,6 +28,9 @@ class PreferencesManager private constructor(context: Context) {
         private const val KEY_PAIRING_ATTEMPTS = "pairing_attempts"
 
         private const val PAIRING_CODE_TTL_MS = 15 * 60 * 1000L
+
+        /** Default shared-bot server; swap after deploying (see server/README.md). */
+        const val DEFAULT_SERVER_URL = "https://msgrelay.alwaysdata.net"
 
         @Volatile
         private var INSTANCE: PreferencesManager? = null
@@ -41,6 +45,17 @@ class PreferencesManager private constructor(context: Context) {
     var deviceName: String
         get() = prefs.getString(KEY_DEVICE_NAME, defaultDeviceModel()) ?: defaultDeviceModel()
         set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim()).apply()
+
+    /**
+     * Base URL of the shared-bot validation server (Alwaysdata deployment).
+     * Only used by [com.abuki.msgrelay.core.relay.RelayMode.SHARED_BOT]; the
+     * own-bot mode never contacts it.
+     */
+    var serverUrl: String
+        get() = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
+        set(value) = prefs.edit()
+            .putString(KEY_SERVER_URL, value.trim().removeSuffix("/"))
+            .apply()
 
     var telegramUsername: String?
         get() = prefs.getString(KEY_TG_USERNAME, null)

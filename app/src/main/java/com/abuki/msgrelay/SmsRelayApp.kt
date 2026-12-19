@@ -33,6 +33,7 @@ class SmsRelayApp : Application() {
             // Schedule guaranteed 15-minute periodic background sync safety net
             SyncWorker.enqueuePeriodic(this)
             // Background command polling safety net + immediate catch-up
+            // (own-bot mode only; no-ops for the shared-bot mode).
             CommandPollWorker.enqueuePeriodic(this)
             CommandPollWorker.enqueueOnce(this)
         }
@@ -55,7 +56,7 @@ class SmsRelayApp : Application() {
                     val prefs = PreferencesManager.getInstance(this@SmsRelayApp)
                     if (!Vault.getInstance(this@SmsRelayApp).isBound || !prefs.isForwardingEnabled) return
 
-                    // Catch up on bot commands missed while offline
+                    // Catch up on bot commands missed while offline (own-bot mode only)
                     CommandPollWorker.enqueueOnce(this@SmsRelayApp)
 
                     val db = LocalDatabase.getInstance(this@SmsRelayApp)

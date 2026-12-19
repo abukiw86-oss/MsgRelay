@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.abuki.msgrelay.core.relay.RelayMode
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -14,11 +15,13 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Encrypted at-rest storage for the relay's identity secrets.
  *
- * The architecture is serverless: the user's own Telegram bot token and the
- * bound chat id exist ONLY on this device. Values are sealed with an
- * AES-256-GCM key generated inside the Android Keystore, so key material
- * never leaves secure hardware (when available) and never appears in
- * SharedPreferences in plaintext.
+ * Two binding shapes are supported (see [com.abuki.msgrelay.core.relay.RelayMode]):
+ *  - SHARED_BOT: a server-issued device token for the community bot;
+ *  - OWN_BOT:    the user's own Telegram bot token + bound chat id.
+ *
+ * Either way, secrets are sealed with an AES-256-GCM key generated inside the
+ * Android Keystore: key material never leaves secure hardware (when available)
+ * and never appears in SharedPreferences in plaintext.
  */
 class Vault private constructor(context: Context) {
 
@@ -33,8 +36,10 @@ class Vault private constructor(context: Context) {
         private const val GCM_TAG_BITS = 128
         private const val VALUE_SEPARATOR = "|"
 
+        private const val KEY_MODE = "relay_mode"
         private const val KEY_BOT_TOKEN = "bot_token"
         private const val KEY_CHAT_ID = "chat_id"
+        private const val KEY_DEVICE_TOKEN = "device_token"
 
         @Volatile
         private var INSTANCE: Vault? = null
@@ -45,29 +50,64 @@ class Vault private constructor(context: Context) {
             }
     }
 
-    /** True once this device is bound to a Telegram chat with a usable bot token. */
-    val isBound: Boolean
-        get() = !botToken.isNullOrBlank() && chatId != null
+    /** Which delivery mode this device is bound to, or null when unpaired. */
+    var mode: RelayMode?
+        get() = RelayMode.fromName(prefs.getString(KEY_MODE, null))
+        private set(value) {
+            prefs.edit().apply {
+                if (value == null) remove(KEY_MODE) else putString(KEY_MODE, value.name)
+            }.apply()
+        }
 
+    /** True once this device holds usable credentials for its mode. */
+    val isBound: Boolean
+        get() = when (mode) {
+            RelayMode.SHARED_BOT -> !deviceToken.isNullOrBlank()
+            RelayMode.OWN_BOT -> !botToken.isNullOrBlank() && chatId != null
+            null -> false
+        }
+
+    /** Server-issued token for the shared-bot (server-relayed) mode. */
+    var deviceToken: String?
+        get() = prefs.getString(KEY_DEVICE_TOKEN, null)?.let { open(it) }
+        set(value) = putSecret(KEY_DEVICE_TOKEN, value)
+
+    /** User's own bot token (serverless mode). */
     var botToken: String?
         get() = prefs.getString(KEY_BOT_TOKEN, null)?.let { open(it) }
         set(value) = putSecret(KEY_BOT_TOKEN, value)
 
+    /** Chat the own-bot mode relays into (serverless mode). */
     var chatId: Long?
         get() = prefs.getString(KEY_CHAT_ID, null)?.let { open(it)?.toLongOrNull() }
         set(value) = putSecret(KEY_CHAT_ID, value?.toString())
 
-    /** Persists a confirmed device-to-chat binding. Called by the pairing flow. */
-    fun saveBinding(token: String, chat: Long) {
-        prefs.edit()
-            .putString(KEY_BOT_TOKEN, seal(token))
-            .putString(KEY_CHAT_ID, seal(chat.toString()))
-            .apply()
+    /** Persists a shared-bot binding confirmed by the validation server. */
+    fun saveSharedBinding(deviceToken: String) {
+        clearSecrets()
+        this.mode = RelayMode.SHARED_BOT
+        putSecret(KEY_DEVICE_TOKEN, deviceToken)
     }
 
-    /** Removes every secret from the device (unpair). */
+    /** Persists an own-bot binding confirmed by /start <code>. */
+    fun saveOwnBinding(token: String, chat: Long) {
+        clearSecrets()
+        this.mode = RelayMode.OWN_BOT
+        putSecret(KEY_BOT_TOKEN, token)
+        putSecret(KEY_CHAT_ID, chat.toString())
+    }
+
+    /** Removes every secret and the mode from the device (unpair). */
     fun clear() {
         prefs.edit().clear().apply()
+    }
+
+    private fun clearSecrets() {
+        prefs.edit()
+            .remove(KEY_DEVICE_TOKEN)
+            .remove(KEY_BOT_TOKEN)
+            .remove(KEY_CHAT_ID)
+            .apply()
     }
 
     // -- Keystore-backed AES-256-GCM sealing ---------------------------------

@@ -22,6 +22,7 @@ import androidx.work.WorkerParameters
 import com.abuki.msgrelay.core.commands.CommandPoller
 import com.abuki.msgrelay.core.preferences.PreferencesManager
 import com.abuki.msgrelay.core.relay.MessageDispatcher
+import com.abuki.msgrelay.core.relay.RelayMode
 import com.abuki.msgrelay.core.security.Vault
 import com.abuki.msgrelay.receiver.SyncAlarmReceiver
 import java.util.concurrent.TimeUnit
@@ -122,13 +123,15 @@ class SyncWorker(
             return Result.success()
         }
 
-        val token = vault.botToken ?: return Result.success()
-
         // Drain the zero-loss queue through the shared delivery pipeline.
         val drain = MessageDispatcher.drainQueue(applicationContext)
 
-        // We're online anyway: consume any pending bot commands in the same pass.
-        CommandPoller.pollOnce(applicationContext, token, timeoutSeconds = 0)
+        // Own-bot mode only: piggyback a command poll while we're online.
+        if (vault.mode == RelayMode.OWN_BOT) {
+            vault.botToken?.let { token ->
+                CommandPoller.pollOnce(applicationContext, token, timeoutSeconds = 0)
+            }
+        }
 
         return if (drain.remaining > 0) {
             // Still work left (offline / rate limited): keep the fallbacks armed.

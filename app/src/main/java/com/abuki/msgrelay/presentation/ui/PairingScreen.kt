@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,23 +41,30 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.abuki.msgrelay.R
 import com.abuki.msgrelay.core.commands.CommandPoller
 import com.abuki.msgrelay.core.preferences.PreferencesManager
+import com.abuki.msgrelay.core.relay.RelayMode
 import com.abuki.msgrelay.core.security.Vault
+import com.abuki.msgrelay.core.server.ServerApiClient
+import com.abuki.msgrelay.core.server.ServerException
 import com.abuki.msgrelay.core.telegram.TelegramApiClient
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-private enum class PairingStep { TOKEN, CODE }
+private enum class PairingStep { CHOOSE, SHARED, TOKEN, CODE }
 
 /**
- * Serverless pairing flow:
+ * Dual-mode pairing:
  *
- *  1. The user pastes their OWN bot token (created via @BotFather) - it is
- *     validated against Telegram with getMe and kept in memory only.
- *  2. The app shows a local 6-digit code and long-polls the bot; the user
- *     sends "/start <code>" in their Telegram chat. On match, the phone
- *     binds itself (token + chat id sealed in the Vault) - no server involved.
+ *  CHOOSE -> pick how to connect.
+ *
+ *  SHARED (primary): open the community bot, send /start, paste the 6-digit
+ *      code it replies with. The validation server exchanges the code for a
+ *      device token - no BotFather, no token handling for the user.
+ *
+ *  TOKEN -> CODE (advanced): the user's OWN bot token, validated with getMe,
+ *      then confirmed by sending "/start <code>" - fully serverless.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,7 +75,7 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
     val prefs = remember { PreferencesManager.getInstance(context) }
     val vault = remember { Vault.getInstance(context) }
 
-    var step by rememberSaveable { mutableStateOf(PairingStep.TOKEN) }
+    var step by rememberSaveable { mutableStateOf(PairingStep.CHOOSE) }
     var botToken by rememberSaveable { mutableStateOf("") }
     var botUsername by rememberSaveable { mutableStateOf("") }
     var pairingCode by rememberSaveable { mutableStateOf(prefs.pairingCode ?: "") }
@@ -78,7 +86,67 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
     var waitingForStart by remember { mutableStateOf(false) }
     var codeInvalidated by remember { mutableStateOf(false) }
 
-    // Step 1: validate the pasted token against Telegram.
+    // -- Shared-bot step state ------------------------------------------------
+    var sharedCode by rememberSaveable { mutableStateOf("") }
+    var serverUrl by rememberSaveable { mutableStateOf(prefs.serverUrl) }
+    var sharedBotUsername by rememberSaveable { mutableStateOf("") }
+    var sharedBotUrl by rememberSaveable { mutableStateOf("") }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    // Fetch the community bot's @username so we can deep-link to it.
+    LaunchedEffect(step) {
+        if (step != PairingStep.SHARED) return@LaunchedEffect
+        ServerApiClient.fetchConfig(prefs.serverUrl).fold(
+            onSuccess = { config ->
+                sharedBotUsername = config.botUsername ?: ""
+                sharedBotUrl = config.botUrl ?: ""
+            },
+            onFailure = {
+                // Non-fatal: the user can still paste the code; the open-bot
+                // button falls back to the generic Telegram app link.
+                sharedBotUsername = ""
+                sharedBotUrl = ""
+            }
+        )
+    }
+
+    // -- Shared-bot pairing: exchange code for a device token ----------------
+    fun submitSharedPairing() {
+        focusManager.clearFocus()
+        val code = sharedCode.trim()
+        if (code.length < 4) {
+            errorMessage = "Enter the 6-digit code the bot sent you."
+            return
+        }
+
+        prefs.serverUrl = serverUrl
+        isBusy = true
+        errorMessage = null
+        scope.launch {
+            ServerApiClient.pair(prefs.serverUrl, code, prefs.deviceName).fold(
+                onSuccess = { success ->
+                    vault.saveSharedBinding(success.deviceToken)
+                    prefs.saveTelegramUser(success.firstName, success.username)
+                    prefs.clearPairingCode()
+                    isBusy = false
+                    onPairingSuccess()
+                },
+                onFailure = { error ->
+                    isBusy = false
+                    errorMessage = when (error) {
+                        is ServerException.Rejected ->
+                            error.message ?: "That code isn't valid. Send /start in the bot for a fresh one."
+                        is ServerException.RateLimited ->
+                            "Too many attempts. Wait a moment and try again."
+                        else ->
+                            error.message ?: "Could not reach the relay server. Check the URL below."
+                    }
+                }
+            )
+        }
+    }
+
+    // -- Own-bot step 1: validate the pasted token against Telegram ----------
     fun validateToken() {
         focusManager.clearFocus()
         val token = botToken.trim()
@@ -111,7 +179,7 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
         }
     }
 
-    // Step 2: long-poll the user's bot until "/start <code>" arrives.
+    // -- Own-bot step 2: long-poll until "/start <code>" arrives --------------
     LaunchedEffect(step) {
         if (step != PairingStep.CODE || botToken.isBlank()) return@LaunchedEffect
 
@@ -136,12 +204,24 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
         }
     }
 
+    fun resetToChooser() {
+        prefs.clearPairingCode()
+        errorMessage = null
+        isBusy = false
+        step = PairingStep.CHOOSE
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        if (step == PairingStep.TOKEN) "Link Your Bot" else "Confirm Link",
+                        when (step) {
+                            PairingStep.CHOOSE -> "Connect Your Phone"
+                            PairingStep.SHARED -> "Connect with Our Bot"
+                            PairingStep.TOKEN -> "Link Your Bot"
+                            PairingStep.CODE -> "Confirm Link"
+                        },
                         fontWeight = FontWeight.Bold
                     )
                 },
@@ -177,7 +257,12 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
             )
 
             Text(
-                text = "Your own bot. Your own chat. No server in between.",
+                text = when (step) {
+                    PairingStep.CHOOSE -> "Pick how you'd like to connect."
+                    PairingStep.SHARED -> "No bot setup needed - just paste a code."
+                    PairingStep.TOKEN, PairingStep.CODE ->
+                        "Your own bot. Your own chat. No server in between."
+                },
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -185,6 +270,43 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
             )
 
             when (step) {
+                PairingStep.CHOOSE -> ChooseStep(
+                    onSharedChosen = {
+                        errorMessage = null
+                        step = PairingStep.SHARED
+                    },
+                    onOwnBotChosen = {
+                        errorMessage = null
+                        step = PairingStep.TOKEN
+                    }
+                )
+
+                PairingStep.SHARED -> SharedStep(
+                    code = sharedCode,
+                    onCodeChange = { sharedCode = it },
+                    botUsername = sharedBotUsername,
+                    botUrl = sharedBotUrl,
+                    serverUrl = serverUrl,
+                    onServerUrlChange = { serverUrl = it },
+                    showAdvanced = showAdvanced,
+                    onToggleAdvanced = { showAdvanced = !showAdvanced },
+                    isBusy = isBusy,
+                    errorMessage = errorMessage,
+                    onOpenBot = {
+                        val target = sharedBotUrl.ifBlank {
+                            "https://t.me/${sharedBotUsername.ifBlank { "bot" }}"
+                        }
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                        }
+                    },
+                    onSubmit = {
+                        focusManager.clearFocus()
+                        submitSharedPairing()
+                    },
+                    onSwitchMode = ::resetToChooser
+                )
+
                 PairingStep.TOKEN -> TokenStep(
                     botToken = botToken,
                     onTokenChange = { botToken = it },
@@ -195,7 +317,8 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
                     onSubmit = {
                         focusManager.clearFocus()
                         validateToken()
-                    }
+                    },
+                    onSwitchMode = ::resetToChooser
                 )
 
                 PairingStep.CODE -> CodeStep(
@@ -215,10 +338,11 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
                     onRestart = {
                         prefs.clearPairingCode()
                         pairingCode = ""
+                        botToken = ""
                         errorMessage = null
                         waitingForStart = false
                         codeInvalidated = false
-                        step = PairingStep.TOKEN
+                        step = PairingStep.CHOOSE
                     }
                 )
             }
@@ -226,7 +350,215 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
     }
 }
 
-// -- Step 1: bot token --------------------------------------------------------
+// -- Step: choose a connection mode -------------------------------------------
+
+@Composable
+private fun ChooseStep(
+    onSharedChosen: () -> Unit,
+    onOwnBotChosen: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+
+        // Primary: shared bot (recommended).
+        Card(
+            onClick = onSharedChosen,
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Group,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        "Connect with our bot",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    SuggestionChip(
+                        onClick = {},
+                        label = { Text("Recommended", fontSize = 11.sp) }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    "Open our Telegram bot, send /start, and paste the code it gives you. " +
+                        "No BotFather, no token, ready in ~30 seconds.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                )
+            }
+        }
+
+        // Advanced: own bot token (serverless).
+        Card(
+            onClick = onOwnBotChosen,
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.SmartToy,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        "Use my own bot",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    "Bring a bot you created with @BotFather. Messages go straight from " +
+                        "your phone to Telegram - no server involved.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+// -- Step: shared-bot code entry ----------------------------------------------
+
+@Composable
+private fun SharedStep(
+    code: String,
+    onCodeChange: (String) -> Unit,
+    botUsername: String,
+    botUrl: String,
+    serverUrl: String,
+    onServerUrlChange: (String) -> Unit,
+    showAdvanced: Boolean,
+    onToggleAdvanced: () -> Unit,
+    isBusy: Boolean,
+    errorMessage: String?,
+    onOpenBot: () -> Unit,
+    onSubmit: () -> Unit,
+    onSwitchMode: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+        StepCard(
+            icon = Icons.Default.Sms,
+            title = "Step 1: Open the bot and send /start",
+            subtitle = if (botUsername.isNotBlank())
+                "Chat with @${botUsername} in Telegram and send /start. It will reply with a 6-digit code."
+            else
+                "Open our bot in Telegram and send /start. It will reply with a 6-digit code."
+        ) {
+            Button(
+                onClick = onOpenBot,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (botUsername.isNotBlank()) "Open @${botUsername}" else "Open Bot in Telegram")
+            }
+        }
+
+        StepCard(
+            icon = Icons.Default.Pin,
+            title = "Step 2: Paste the code here",
+            subtitle = "Type the 6-digit code the bot sent you."
+        ) {
+            OutlinedTextField(
+                value = code,
+                onValueChange = { input ->
+                    onCodeChange(input.filter { it.isDigit() }.take(6))
+                },
+                label = { Text("Pairing code") },
+                placeholder = { Text("123456") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.NumberPassword,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+                textStyle = LocalTextStyle.current.copy(
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 6.sp
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "⏳ Codes expire after 15 minutes - send /start again for a new one.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            errorMessage?.let {
+                Spacer(modifier = Modifier.height(10.dp))
+                ErrorCard(it)
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Button(
+                onClick = onSubmit,
+                enabled = !isBusy && code.length == 6,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text("Connect", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Advanced: relay server URL (only needed for non-default deployments).
+        TextButton(onClick = onToggleAdvanced, modifier = Modifier.fillMaxWidth()) {
+            Text(if (showAdvanced) "Hide server settings" else "Server settings")
+        }
+
+        if (showAdvanced) {
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = onServerUrlChange,
+                label = { Text("Relay server URL") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done
+                ),
+                textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        TextButton(onClick = onSwitchMode, modifier = Modifier.fillMaxWidth()) {
+            Text("← Choose a different way to connect")
+        }
+    }
+}
+
+// -- Step: own-bot token --------------------------------------------------------
 
 @Composable
 private fun TokenStep(
@@ -236,7 +568,8 @@ private fun TokenStep(
     onToggleVisibility: () -> Unit,
     isBusy: Boolean,
     errorMessage: String?,
-    onSubmit: () -> Unit
+    onSubmit: () -> Unit,
+    onSwitchMode: () -> Unit
 ) {
     StepCard(
         icon = Icons.Default.SmartToy,
@@ -272,15 +605,15 @@ private fun TokenStep(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        val context = LocalContext.current
+        val tokenContext = LocalContext.current
         OutlinedButton(
             onClick = {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/BotFather"))
-                runCatching { context.startActivity(intent) }
+                runCatching { tokenContext.startActivity(intent) }
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text("Open @BotFather in Telegram")
         }
@@ -318,10 +651,15 @@ private fun TokenStep(
                 Text("Validate & Continue", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
         }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        TextButton(onClick = onSwitchMode, modifier = Modifier.fillMaxWidth()) {
+            Text("← Choose a different way to connect")
+        }
     }
 }
 
-// -- Step 2: code confirmation ------------------------------------------------
+// -- Step: own-bot code confirmation --------------------------------------------
 
 @Composable
 private fun CodeStep(
@@ -390,7 +728,7 @@ private fun CodeStep(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Open Bot in Telegram")
             }
@@ -445,7 +783,7 @@ private fun CodeStep(
     }
 }
 
-// -- Shared pieces -------------------------------------------------------------
+// -- Shared pieces ---------------------------------------------------------------
 
 @Composable
 private fun StepCard(
