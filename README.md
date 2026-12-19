@@ -182,4 +182,3 @@ server/                          # Shared-bot validation server (FastAPI, deploy
 backendcodes_backup/             # Archived v1 server (git-ignored, reference only)
 ```
 
-> **Note:** the old v1 backend lives untracked in `backendcodes_backup/`. The current shared-bot server is a clean rebuild in `server/` and **is** tracked (only its `.env` and `data.db` are ignored).
