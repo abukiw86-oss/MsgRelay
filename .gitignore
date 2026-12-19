@@ -49,6 +49,14 @@ captures/
 
 # Archived backend (legacy server architecture - intentionally untracked)
 backendcodes_backup/
+
+# Shared-bot server runtime files (code IS tracked, secrets/data are not)
+# Secrets: .env anywhere in the repo (root, server/, any future dir)
+.env
+server/.env
+server/data.db
+server/venv/
+server/**/__pycache__/
 __pycache__/
 *.py[cod]
 *$py.class
