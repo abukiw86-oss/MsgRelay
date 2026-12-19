@@ -78,7 +78,7 @@ fun PairingScreen(onPairingSuccess: () -> Unit) {
     var step by rememberSaveable { mutableStateOf(PairingStep.CHOOSE) }
     var botToken by rememberSaveable { mutableStateOf("") }
     var botUsername by rememberSaveable { mutableStateOf("") }
-    var pairingCode by rememberSaveable { mutableStateOf(prefs.pairingCode ?: "") }
+    var pairingCode by rememberSaveable { mutableStateOf(prefs.pairingCode?.takeIf { it.length == 6 } ?: "") }
 
     var isBusy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }

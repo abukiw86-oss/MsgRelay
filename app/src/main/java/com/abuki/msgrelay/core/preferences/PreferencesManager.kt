@@ -90,11 +90,12 @@ class PreferencesManager private constructor(context: Context) {
      * for 15 minutes. Also resets the wrong-attempt counter.
      */
     fun startPairing(): String {
-        pairingCode?.takeIf { pairingCodeIsValid }?.let { return it }
+        // Only resume a well-formed 6-digit code. (An earlier version of this
+        // generator emitted 1,000,000 digits instead of 6, which froze the UI
+        // in text layout and exhausted native memory; discard any such value.)
+        pairingCode?.takeIf { pairingCodeIsValid && it.length == 6 }?.let { return it }
 
-        val code = SecureRandom().let { random ->
-            (0..999_999).map { random.nextInt(10) }.joinToString("")
-        }
+        val code = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
         prefs.edit()
             .putString(KEY_PAIRING_CODE, code)
             .putLong(KEY_PAIRING_CODE_EXPIRES, System.currentTimeMillis() + PAIRING_CODE_TTL_MS)
